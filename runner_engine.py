@@ -23,6 +23,7 @@ from cluster_registry import CatalystCenterClusterCatalog, load_cluster_catalog
 
 ProgressCallback = Callable[[float, float, str], Awaitable[None]]
 GENERATED_FILE_MAX_BYTES = 1024 * 1024
+ACTIVE_TASK_STATUSES = {TaskLifecycleStatus.SUBMITTED, TaskLifecycleStatus.RUNNING}
 
 
 @dataclass(slots=True)
@@ -528,26 +529,18 @@ class RunnerEngine:
     ) -> Callable[[dict[str, Any], Any], None]:
         def handler(status_data: dict[str, Any], runner_config: Any = None) -> None:
             status = status_data.get("status", "unknown")
+            # The monitor publishes the terminal status together with the module result.
+            if status in {"successful", "failed", "timeout", "canceled", "cancelled"}:
+                return
             message = status_data.get("job_explanation") or f"Runner status: {status}"
-            if status in {"starting", "running"}:
-                new_status = TaskLifecycleStatus.RUNNING
-                progress = 10 if status == "starting" else 20
-            elif status == "failed":
-                new_status = TaskLifecycleStatus.FAILED
-                progress = 100
-            elif status == "successful":
-                new_status = TaskLifecycleStatus.COMPLETED
-                progress = 100
-            else:
-                new_status = TaskLifecycleStatus.RUNNING
-                progress = 15
+            progress = {"starting": 10, "running": 20}.get(status, 15)
             self._schedule_progress_update(
                 task_id=task_id,
                 progress=progress,
                 total=100,
                 message=message,
                 callback=callback,
-                status=new_status,
+                status=TaskLifecycleStatus.RUNNING,
             )
 
         return handler
@@ -636,17 +629,20 @@ class RunnerEngine:
         status: TaskLifecycleStatus,
         append_event: dict[str, Any] | None = None,
     ) -> None:
-        record = await self.store.get_task(task_id)
-        if record is None:
+        def update_progress(record: TaskRecord) -> bool:
+            if record.status not in ACTIVE_TASK_STATUSES:
+                return False
+            record.progress = progress
+            record.total = total
+            record.status = status
+            record.status_message = message
+            record.updated_at = utc_now()
+            if append_event:
+                record.events.append(append_event)
+            return True
+
+        if not await self.store.update_task(task_id, update_progress):
             return
-        record.progress = progress
-        record.total = total
-        record.status = status
-        record.status_message = message
-        record.updated_at = utc_now()
-        if append_event:
-            record.events.append(append_event)
-        await self.store.save_task(record)
         if callback is not None:
             try:
                 await callback(progress, total, message)
@@ -667,11 +663,18 @@ class RunnerEngine:
         status = getattr(runner, "status", "failed")
         rc = getattr(runner, "rc", None)
         result_path = artifact_dir / "project" / "result.json"
-        result: dict[str, Any] | None = None
-        if result_path.exists():
+        try:
             result = orjson.loads(result_path.read_bytes())
-            if isinstance(result, dict):
+        except (OSError, orjson.JSONDecodeError):
+            result = None
+        if isinstance(result, dict) and result:
+            try:
                 result = self._attach_generated_file_outputs(result, artifact_dir=artifact_dir)
+            except OSError:
+                # Optional exports must not prevent publication of the module result.
+                result["generatedFilesError"] = "Could not read generated files"
+        else:
+            result = None
         final_status = (
             TaskLifecycleStatus.COMPLETED
             if not timed_out and status == "successful" and rc == 0
@@ -686,19 +689,23 @@ class RunnerEngine:
                 else f"Workflow failed with status={status} rc={rc}"
             )
         )
-        record = await self.store.get_task(task_id)
-        if record is None:
+        def finalize(record: TaskRecord) -> bool:
+            if record.status not in ACTIVE_TASK_STATUSES:
+                return False
+            record.status = final_status
+            record.status_message = final_message
+            record.progress = 100
+            record.updated_at = utc_now()
+            record.result = result if result is not None else {
+                "status": status,
+                "rc": rc,
+                "stdout": str(artifact_dir / "artifacts" / record.runner_ident / "stdout"),
+                "moduleResultUnavailableReason": "result.json is missing, unreadable, or not a nonempty JSON object",
+            }
+            return True
+
+        if not await self.store.update_task(task_id, finalize):
             return
-        record.status = final_status
-        record.status_message = final_message
-        record.progress = 100
-        record.updated_at = utc_now()
-        record.result = result or {
-            "status": status,
-            "rc": rc,
-            "stdout": str(artifact_dir / "artifacts" / record.runner_ident / "stdout"),
-        }
-        await self.store.save_task(record)
         if callback is not None:
             try:
                 await callback(100, 100, final_message)
