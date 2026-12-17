@@ -1,9 +1,14 @@
+import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from redis.exceptions import WatchError
 
 import runner_engine
-from redis_store import InMemoryTaskStore
+from models import TaskLifecycleStatus, TaskRecord
+from redis_store import InMemoryTaskStore, RedisTaskStore
 from runner_engine import RunnerEngine
 from settings import Settings
 
@@ -32,6 +37,145 @@ async def test_submit_workflow_creates_submitted_task(tmp_path: Path):
     assert record is not None
     assert record.status.value in {"submitted", "running"}
     assert record.module_name == "site_workflow_manager"
+
+
+@pytest.fixture
+def running_task(tmp_path: Path) -> TaskRecord:
+    return TaskRecord(
+        task_id="runner-task",
+        tenant_id="default",
+        tool_name="site",
+        module_name="site_workflow_manager",
+        status=TaskLifecycleStatus.RUNNING,
+        status_message="Runner status: running",
+        artifact_dir=str(tmp_path),
+        runner_ident="runner-task",
+        module_args={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_status", "rc", "changed", "expected_status"),
+    [
+        ("successful", 0, True, TaskLifecycleStatus.COMPLETED),
+        ("successful", 0, False, TaskLifecycleStatus.COMPLETED),
+        ("failed", 2, False, TaskLifecycleStatus.FAILED),
+    ],
+)
+async def test_runner_publishes_terminal_status_with_module_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_task: TaskRecord,
+    runner_status: str,
+    rc: int,
+    changed: bool,
+    expected_status: TaskLifecycleStatus,
+):
+    engine = RunnerEngine(
+        Settings(runner_artifact_root=tmp_path, catalyst_center_clusters_file=tmp_path / "clusters.yaml"),
+        store=InMemoryTaskStore(),
+    )
+    await engine.store.save_task(running_task)
+    schedule = Mock()
+    monkeypatch.setattr(engine, "_schedule_progress_update", schedule)
+    handler = engine._make_status_handler(running_task.task_id, None)
+    handler({"status": runner_status})
+    schedule.assert_not_called()
+    assert await engine.get_task(running_task.task_id) == running_task
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "result.json").write_text(json.dumps({"changed": changed}), encoding="utf-8")
+    thread = Mock()
+    thread.is_alive.return_value = False
+    await engine._monitor_runner(
+        task_id=running_task.task_id,
+        runner=SimpleNamespace(status=runner_status, rc=rc),
+        thread=thread,
+        artifact_dir=tmp_path,
+        callback=None,
+    )
+
+    final = await engine.get_task(running_task.task_id)
+    assert final is not None
+    assert final.status is expected_status
+    assert final.to_status_payload()["result"]["changed"] is changed
+    await engine._emit_progress(
+        running_task.task_id, 90, 100, "Delayed callback",
+        callback=None, status=TaskLifecycleStatus.RUNNING,
+    )
+    assert await engine.get_task(running_task.task_id) == final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_result", [None, "{", "[]"])
+async def test_runner_finalizes_when_module_result_is_unavailable(
+    tmp_path: Path, running_task: TaskRecord, raw_result: str | None
+):
+    engine = RunnerEngine(
+        Settings(runner_artifact_root=tmp_path, catalyst_center_clusters_file=tmp_path / "clusters.yaml"),
+        store=InMemoryTaskStore(),
+    )
+    await engine.store.save_task(running_task)
+    if raw_result is not None:
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "result.json").write_text(raw_result, encoding="utf-8")
+    thread = Mock()
+    thread.is_alive.return_value = False
+
+    await engine._monitor_runner(
+        task_id=running_task.task_id,
+        runner=SimpleNamespace(status="successful", rc=0),
+        thread=thread,
+        artifact_dir=tmp_path,
+        callback=None,
+    )
+
+    final = await engine.get_task(running_task.task_id)
+    assert final is not None
+    assert final.status is TaskLifecycleStatus.COMPLETED
+    assert final.result is not None
+    assert final.result["moduleResultUnavailableReason"]
+    assert "changed" not in final.result
+
+
+@pytest.mark.asyncio
+async def test_redis_progress_cannot_overwrite_concurrent_final_result(
+    tmp_path: Path, running_task: TaskRecord
+):
+    settings = Settings(runner_artifact_root=tmp_path, catalyst_center_clusters_file=tmp_path / "clusters.yaml")
+    store = RedisTaskStore(settings)
+    engine = RunnerEngine(settings, store=store)
+    final = running_task.model_copy(update={
+        "status": TaskLifecycleStatus.COMPLETED,
+        "result": {"changed": False},
+    })
+    stale_pipe = AsyncMock()
+    stale_pipe.__aenter__.return_value = stale_pipe
+    stale_pipe.get.return_value = running_task.model_dump_json().encode()
+    stale_pipe.multi = Mock()
+    stale_pipe.set = Mock()
+    stale_pipe.execute.side_effect = WatchError
+    current_pipe = AsyncMock()
+    current_pipe.__aenter__.return_value = current_pipe
+    current_pipe.get.return_value = final.model_dump_json().encode()
+    current_pipe.multi = Mock()
+    current_pipe.set = Mock()
+    store._client = Mock()
+    store._client.pipeline.side_effect = [stale_pipe, current_pipe]
+    progress_callback = AsyncMock()
+
+    await engine._emit_progress(
+        running_task.task_id, 90, 100, "Delayed callback",
+        callback=progress_callback, status=TaskLifecycleStatus.RUNNING,
+    )
+
+    stale_pipe.execute.assert_awaited_once()
+    current_pipe.get.assert_awaited_once()
+    current_pipe.set.assert_not_called()
+    progress_callback.assert_not_awaited()
 
 
 @pytest.mark.asyncio
